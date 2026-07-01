@@ -1,0 +1,15 @@
+{
+  "name": "motion-step-applier",
+  "version": "1.0.0",
+  "description": "Figma Motion plugin that converts smooth keyframe animation into a stepped / low-frame-rate look by inserting HOLD keyframes at regular intervals.",
+  "license": "MIT",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "watch": "tsc -p tsconfig.json --watch",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@figma/plugin-typings": "^1.100.0",
+    "typescript": "^5.4.0"
+  }
+}

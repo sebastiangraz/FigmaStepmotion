@@ -30,11 +30,21 @@ Tracks with no motion are skipped.
 | Control | Description |
 | --- | --- |
 | **Step density** | Step interval as a percentage of each track's duration. A live label shows the resulting ms-per-step for the current selection. |
-| **Tracks to affect** | `Translation`, `Rotation`, `Opacity`, `Scale`, or `All`. |
+| **Properties to step** | A live checklist of the animatable tracks actually present on the selection (translate, rotation, opacity, scale, corner radius, width, fill/stroke color, effect fields, …). Tick individual properties to step only those; leave **Select all** ticked to step the whole node. |
 
-`Translation` matches `TRANSLATION_XY / _X / _Y`, `Scale` matches
-`SCALE_XY / _X / _Y`. Only `FLOAT` and `VECTOR` tracks are stepped; other value
-kinds (color, text, bool, …) are left untouched.
+### Per-property granularity
+
+Figma's Motion API does **not** expose which keyframes are selected in the
+timeline — a plugin only sees the selected scene nodes, not a keyframe
+selection. So granularity is driven from the panel: the plugin reads each
+selected node's `manualKeyframeTracks`, lists every track it finds, and steps
+only the ticked ones. Selecting the whole node in the timeline maps to leaving
+every property ticked.
+
+No property is filtered out. `FLOAT`, `VECTOR`, `COLOR` (fills/strokes/effect
+colors) and the compound geometric values are sampled and stepped; other value
+kinds (text, bool) are made discrete by flattening their easing to `HOLD`.
+Tracks with no motion are skipped.
 
 ## Build
 

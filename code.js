@@ -13,6 +13,17 @@
 //
 // The result is fully discrete: every keyframe after the first is set to HOLD.
 //
+// Property granularity
+// --------------------
+// Figma's Motion API does NOT expose which keyframes are selected in the
+// timeline — a plugin only sees `figma.currentPage.selection` (scene nodes).
+// So "step only rotation" is driven from the panel instead: the plugin
+// enumerates every animatable track on the selection (translate, rotation,
+// opacity, scale, corner radius, width, fill/stroke COLOR, effect fields, …)
+// and the UI shows one checkbox per track. Ticking all == stepping the whole
+// node; ticking one == stepping only that property. No property is filtered
+// out — anything with keyframes can be stepped.
+//
 // Figma Motion API used:
 //   node.manualKeyframeTracks                   -> read tracks (readonly)
 //   node.applyManualKeyframeTrack(field, track) -> write a track back
@@ -23,13 +34,6 @@
 // ---------------------------------------------------------------------------
 const TIME_TOLERANCE = 0.01; // seconds; matching + duplicate-insert tolerance
 const VALUE_EPSILON = 1e-6; // "no motion" threshold for numeric values
-const TRACK_GROUPS = {
-    TRANSLATION: ['TRANSLATION_XY', 'TRANSLATION_X', 'TRANSLATION_Y'],
-    ROTATION: ['ROTATION'],
-    OPACITY: ['OPACITY'],
-    SCALE: ['SCALE_XY', 'SCALE_X', 'SCALE_Y'],
-};
-const NON_PROPERTY_KEYS = ['fills', 'strokes', 'effects'];
 const HOLD_EASING = { type: 'HOLD' };
 // Control points for Figma's named easings, as cubic-bezier (x1,y1,x2,y2).
 const NAMED_BEZIER = {
@@ -40,15 +44,55 @@ const NAMED_BEZIER = {
     EASE_OUT_BACK: [0.34, 1.56, 0.64, 1],
     EASE_IN_AND_OUT_BACK: [0.68, -0.6, 0.32, 1.6],
 };
+// Friendly labels for the property fields the panel is most likely to show.
+// Any field not listed falls back to a title-cased version of its enum name,
+// so nothing is ever hidden from the user.
+const PROPERTY_LABELS = {
+    TRANSLATION_X: 'Translate X',
+    TRANSLATION_Y: 'Translate Y',
+    TRANSLATION_XY: 'Translate',
+    ROTATION: 'Rotation',
+    SCALE_X: 'Scale X',
+    SCALE_Y: 'Scale Y',
+    SCALE_XY: 'Scale',
+    OPACITY: 'Opacity',
+    CORNER_RADIUS: 'Corner radius',
+    STROKE_WEIGHT: 'Stroke weight',
+    WIDTH: 'Width',
+    HEIGHT: 'Height',
+    STACK_SPACING: 'Gap',
+    GRID_ROW_GAP: 'Row gap',
+    GRID_COLUMN_GAP: 'Column gap',
+    PATH_TRIM_START: 'Trim start',
+    PATH_TRIM_END: 'Trim end',
+};
+const EFFECT_LABELS = {
+    COLOR: 'color',
+    SECONDARY_COLOR: 'secondary color',
+    RADIUS: 'radius',
+    SPREAD: 'spread',
+    OFFSET_X: 'offset X',
+    OFFSET_Y: 'offset Y',
+    EFFECT_OPACITY: 'opacity',
+};
 // ---------------------------------------------------------------------------
-// Value helpers — only FLOAT and VECTOR are interpolated; other value kinds
-// (COLOR, TEXT_DATA, BOOL, …) are sample-and-held as-is.
+// Value helpers — FLOAT, VECTOR, COLOR and the compound geometric values are
+// interpolated; other value kinds (TEXT_DATA, BOOL) are sample-and-held as-is.
 // ---------------------------------------------------------------------------
 function lerp(a, b, f) {
     return a + (b - a) * f;
 }
+function lerpRGBA(a, b, f) {
+    return { r: lerp(a.r, b.r, f), g: lerp(a.g, b.g, f), b: lerp(a.b, b.b, f), a: lerp(a.a, b.a, f) };
+}
 function isInterpolatable(v) {
-    return v.type === 'FLOAT' || v.type === 'VECTOR';
+    return (v.type === 'FLOAT' ||
+        v.type === 'VECTOR' ||
+        v.type === 'COLOR' ||
+        v.type === 'CIRCLE' ||
+        v.type === 'LINE' ||
+        v.type === 'CIRCLE_POINT' ||
+        v.type === 'COLOR_POINT');
 }
 function cloneValue(v) {
     if (v.type === 'FLOAT')
@@ -67,6 +111,51 @@ function interpValue(a, b, f) {
             value: { x: lerp(a.value.x, b.value.x, f), y: lerp(a.value.y, b.value.y, f) },
         };
     }
+    if (a.type === 'COLOR' && b.type === 'COLOR') {
+        return { type: 'COLOR', value: lerpRGBA(a.value, b.value, f) };
+    }
+    if (a.type === 'CIRCLE' && b.type === 'CIRCLE') {
+        return {
+            type: 'CIRCLE',
+            value: {
+                x: lerp(a.value.x, b.value.x, f),
+                y: lerp(a.value.y, b.value.y, f),
+                radius: lerp(a.value.radius, b.value.radius, f),
+            },
+        };
+    }
+    if (a.type === 'LINE' && b.type === 'LINE') {
+        return {
+            type: 'LINE',
+            value: {
+                x: lerp(a.value.x, b.value.x, f),
+                y: lerp(a.value.y, b.value.y, f),
+                x2: lerp(a.value.x2, b.value.x2, f),
+                y2: lerp(a.value.y2, b.value.y2, f),
+            },
+        };
+    }
+    if (a.type === 'CIRCLE_POINT' && b.type === 'CIRCLE_POINT') {
+        return {
+            type: 'CIRCLE_POINT',
+            value: {
+                x: lerp(a.value.x, b.value.x, f),
+                y: lerp(a.value.y, b.value.y, f),
+                radius: lerp(a.value.radius, b.value.radius, f),
+                angle: lerp(a.value.angle, b.value.angle, f),
+            },
+        };
+    }
+    if (a.type === 'COLOR_POINT' && b.type === 'COLOR_POINT') {
+        return {
+            type: 'COLOR_POINT',
+            value: {
+                x: lerp(a.value.x, b.value.x, f),
+                y: lerp(a.value.y, b.value.y, f),
+                color: lerpRGBA(a.value.color, b.value.color, f),
+            },
+        };
+    }
     return cloneValue(a); // mixed / non-numeric: hold the earlier value
 }
 function valuesEqual(a, b) {
@@ -77,6 +166,12 @@ function valuesEqual(a, b) {
     if (a.type === 'VECTOR' && b.type === 'VECTOR') {
         return (Math.abs(a.value.x - b.value.x) < VALUE_EPSILON &&
             Math.abs(a.value.y - b.value.y) < VALUE_EPSILON);
+    }
+    if (a.type === 'COLOR' && b.type === 'COLOR') {
+        return (Math.abs(a.value.r - b.value.r) < VALUE_EPSILON &&
+            Math.abs(a.value.g - b.value.g) < VALUE_EPSILON &&
+            Math.abs(a.value.b - b.value.b) < VALUE_EPSILON &&
+            Math.abs(a.value.a - b.value.a) < VALUE_EPSILON);
     }
     return JSON.stringify(a) === JSON.stringify(b);
 }
@@ -192,8 +287,6 @@ function stepKeyframes(keyframes, stepFraction) {
     if (keyframes.length < 2)
         return null;
     const sorted = keyframes.map(toWorking).sort((a, b) => a.timelinePosition - b.timelinePosition);
-    if (!isInterpolatable(sorted[0].value))
-        return null;
     const t0 = sorted[0].timelinePosition;
     const tEnd = sorted[sorted.length - 1].timelinePosition;
     const duration = tEnd - t0;
@@ -202,18 +295,23 @@ function stepKeyframes(keyframes, stepFraction) {
     // Skip tracks with no motion.
     if (!sorted.some((k) => !valuesEqual(k.value, sorted[0].value)))
         return null;
-    const interval = stepFraction * duration;
-    if (interval <= 0)
-        return null;
-    // Sample the eased curve at each grid time BEFORE we flatten easings to HOLD.
+    // Continuous values get intermediate samples inserted at the step grid.
+    // Discrete values (text/bool) can't be sampled meaningfully — we still make
+    // them fully discrete below by flattening every easing to HOLD.
     const newKfs = [];
-    for (let n = 1;; n++) {
-        const t = t0 + n * interval;
-        if (t >= tEnd - TIME_TOLERANCE)
-            break; // strictly before the endpoint
-        if (hasKeyframeNear(sorted, t))
-            continue; // duplicate-time prevention
-        newKfs.push({ timelinePosition: t, value: sampleEased(sorted, t), easing: HOLD_EASING });
+    if (isInterpolatable(sorted[0].value)) {
+        const interval = stepFraction * duration;
+        if (interval > 0) {
+            // Sample the eased curve at each grid time BEFORE we flatten to HOLD.
+            for (let n = 1;; n++) {
+                const t = t0 + n * interval;
+                if (t >= tEnd - TIME_TOLERANCE)
+                    break; // strictly before the endpoint
+                if (hasKeyframeNear(sorted, t))
+                    continue; // duplicate-time prevention
+                newKfs.push({ timelinePosition: t, value: sampleEased(sorted, t), easing: HOLD_EASING });
+            }
+        }
     }
     const merged = sorted.concat(newKfs).sort((a, b) => a.timelinePosition - b.timelinePosition);
     // Make the whole range discrete: every keyframe after the first snaps (HOLD).
@@ -235,36 +333,138 @@ function isMotionCapable(node) {
         typeof n.manualKeyframeTracks === 'object' &&
         n.manualKeyframeTracks !== null);
 }
-function propertyFieldsOf(tracks) {
-    return Object.keys(tracks).filter((k) => NON_PROPERTY_KEYS.indexOf(k) === -1);
+function isBinding(x) {
+    return Array.isArray(x.keyframes);
 }
-function resolveFields(available, requested) {
-    if (requested.length === 0 || requested.indexOf('All') !== -1)
-        return available;
-    const wanted = new Set();
-    for (const group of requested) {
-        if (group === 'All')
+function titleCase(name) {
+    const lower = name.toLowerCase().split('_').join(' ');
+    return lower.charAt(0).toUpperCase() + lower.slice(1);
+}
+function propertyLabel(name) {
+    return PROPERTY_LABELS[name] || titleCase(name);
+}
+function effectFieldLabel(field) {
+    return EFFECT_LABELS[field] || titleCase(field).toLowerCase();
+}
+function paintLabel(collection, index, binding) {
+    const base = (collection === 'fills' ? 'Fill' : 'Stroke') + ' ' + (index + 1);
+    return binding.baseValue && binding.baseValue.type === 'COLOR' ? base + ' color' : base;
+}
+function collectPaint(coll, collection, out) {
+    if (!coll)
+        return;
+    for (const idxStr of Object.keys(coll)) {
+        const index = Number(idxStr);
+        const track = coll[index];
+        if (!track)
             continue;
-        for (const field of TRACK_GROUPS[group])
-            wanted.add(field);
+        if (isBinding(track)) {
+            out.push({
+                key: collection + ':' + index,
+                label: paintLabel(collection, index, track),
+                field: { type: 'INDEXED_ITEM', collection, index },
+                binding: track,
+            });
+        }
+        else {
+            // A paint whose animatable channels are exposed as component props.
+            for (const propId of Object.keys(track.properties)) {
+                const binding = track.properties[propId];
+                if (!binding)
+                    continue;
+                out.push({
+                    key: collection + ':' + index + ':' + propId,
+                    label: (collection === 'fills' ? 'Fill' : 'Stroke') + ' ' + (index + 1) + ' · ' + propId,
+                    field: { type: 'INDEXED_ITEM', collection, index, propertyId: propId },
+                    binding,
+                });
+            }
+        }
     }
-    return available.filter((f) => wanted.has(f));
+}
+function collectEffects(coll, out) {
+    if (!coll)
+        return;
+    for (const idxStr of Object.keys(coll)) {
+        const index = Number(idxStr);
+        const effect = coll[index];
+        if (!effect)
+            continue;
+        for (const fieldName of Object.keys(effect)) {
+            if (fieldName === 'properties') {
+                const props = effect.properties;
+                if (!props)
+                    continue;
+                for (const propId of Object.keys(props)) {
+                    const binding = props[propId];
+                    if (!binding)
+                        continue;
+                    out.push({
+                        key: 'effects:' + index + ':prop:' + propId,
+                        label: 'Effect ' + (index + 1) + ' · ' + propId,
+                        field: { type: 'INDEXED_ITEM', collection: 'effects', index, propertyId: propId },
+                        binding,
+                    });
+                }
+                continue;
+            }
+            const binding = effect[fieldName];
+            if (!binding || !binding.keyframes)
+                continue;
+            out.push({
+                key: 'effects:' + index + ':' + fieldName,
+                label: 'Effect ' + (index + 1) + ' ' + effectFieldLabel(fieldName),
+                field: {
+                    type: 'INDEXED_ITEM',
+                    collection: 'effects',
+                    index,
+                    field: fieldName,
+                },
+                binding,
+            });
+        }
+    }
+}
+// Every animatable track on the node — no property is filtered out.
+function collectDescriptors(tracks) {
+    const out = [];
+    const asRecord = tracks;
+    for (const name of Object.keys(tracks)) {
+        if (name === 'fills' || name === 'strokes' || name === 'effects')
+            continue;
+        const binding = asRecord[name];
+        if (!binding || !binding.keyframes)
+            continue;
+        out.push({
+            key: 'PROPERTY:' + name,
+            label: propertyLabel(name),
+            field: { type: 'PROPERTY', name: name },
+            binding,
+        });
+    }
+    collectPaint(tracks.fills, 'fills', out);
+    collectPaint(tracks.strokes, 'strokes', out);
+    collectEffects(tracks.effects, out);
+    return out;
 }
 function applySteppingToNode(node, opts) {
     const out = { nodeTouched: false, insertedTotal: 0, tracksTouched: 0 };
     if (!isMotionCapable(node))
         return out;
-    const tracks = node.manualKeyframeTracks;
-    const fields = resolveFields(propertyFieldsOf(tracks), opts.tracks);
+    const descriptors = collectDescriptors(node.manualKeyframeTracks);
     const stepFraction = opts.stepPercent / 100;
-    for (const field of fields) {
-        const binding = tracks[field];
-        if (!binding)
+    const wanted = opts.keys === 'ALL' ? null : new Set(opts.keys);
+    for (const d of descriptors) {
+        if (wanted && !wanted.has(d.key))
             continue;
-        const result = stepKeyframes(binding.keyframes, stepFraction);
+        const result = stepKeyframes(d.binding.keyframes, stepFraction);
         if (!result)
             continue;
-        node.applyManualKeyframeTrack({ type: 'PROPERTY', name: field }, { id: binding.id, baseValue: binding.baseValue, keyframes: result.keyframes.map(toInput) });
+        node.applyManualKeyframeTrack(d.field, {
+            id: d.binding.id,
+            baseValue: d.binding.baseValue,
+            keyframes: result.keyframes.map(toInput),
+        });
         out.nodeTouched = true;
         out.tracksTouched += 1;
         out.insertedTotal += result.inserted;
@@ -272,34 +472,36 @@ function applySteppingToNode(node, opts) {
     return out;
 }
 // ---------------------------------------------------------------------------
-// Selection info — report the animation duration so the UI can show ms/step.
+// Selection info — report the available tracks (for the checklist) and the
+// animation duration (so the UI can show ms/step).
 // ---------------------------------------------------------------------------
-function selectionDurationSeconds() {
+function gatherSelectionInfo() {
     let duration = 0;
-    let trackCount = 0;
+    const seen = new Map(); // key -> label, insertion-ordered
     for (const node of figma.currentPage.selection) {
         if (!isMotionCapable(node))
             continue;
-        const tracks = node.manualKeyframeTracks;
-        for (const field of propertyFieldsOf(tracks)) {
-            const binding = tracks[field];
-            if (!binding || binding.keyframes.length < 2)
+        for (const d of collectDescriptors(node.manualKeyframeTracks)) {
+            if (d.binding.keyframes.length < 2)
                 continue;
-            trackCount += 1;
-            const times = binding.keyframes.map((k) => k.timelinePosition);
-            const d = Math.max.apply(null, times) - Math.min.apply(null, times);
-            if (d > duration)
-                duration = d;
+            if (!seen.has(d.key))
+                seen.set(d.key, d.label);
+            const times = d.binding.keyframes.map((k) => k.timelinePosition);
+            const span = Math.max.apply(null, times) - Math.min.apply(null, times);
+            if (span > duration)
+                duration = span;
         }
     }
-    return { duration, trackCount };
+    const tracks = [];
+    seen.forEach((label, key) => tracks.push({ key, label }));
+    return { duration, tracks };
 }
 function postSelectionInfo() {
-    const info = selectionDurationSeconds();
+    const info = gatherSelectionInfo();
     figma.ui.postMessage({
         type: 'selectionInfo',
         durationSeconds: info.duration,
-        trackCount: info.trackCount,
+        tracks: info.tracks,
     });
 }
 // ---------------------------------------------------------------------------
@@ -311,6 +513,9 @@ function runApply(opts) {
         return 'Select one or more animated nodes first.';
     if (!(opts.stepPercent > 0))
         return 'Step density must be greater than 0%.';
+    if (opts.keys !== 'ALL' && opts.keys.length === 0) {
+        return 'Select at least one property to step.';
+    }
     let nodesTouched = 0;
     let insertedTotal = 0;
     let tracksTouched = 0;
@@ -326,7 +531,7 @@ function runApply(opts) {
         return 'No matching animated tracks found in the selection.';
     return `Stepped ${tracksTouched} track(s) across ${nodesTouched} node(s) — inserted ${insertedTotal} hold keyframe(s).`;
 }
-figma.showUI(__html__, { width: 320, height: 380, themeColors: true });
+figma.showUI(__html__, { width: 320, height: 440, themeColors: true });
 postSelectionInfo();
 figma.on('selectionchange', postSelectionInfo);
 figma.ui.onmessage = (msg) => {
